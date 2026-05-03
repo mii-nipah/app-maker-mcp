@@ -16,6 +16,7 @@ const DEFAULT_HEIGHT: u32 = 720;
 const DEFAULT_DEPTH: u8 = 24;
 const DEFAULT_DISPLAY_START: u16 = 99;
 const DISPLAY_SEARCH_LIMIT: u16 = 199;
+const PARENT_DISPLAY_ENV: &str = "APPMAKER_PARENT_DISPLAY";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Geometry {
@@ -164,12 +165,15 @@ impl AppSessionManager {
             None => find_free_display_number()?,
         };
         let display = format!(":{display_number}");
+        let parent_display = detect_parent_display(&display).await?;
 
-        let mut xephyr = spawn_xephyr(&display, geometry).await?;
-        wait_for_display(&display).await.map_err(|error| {
-            let _ = xephyr.start_kill();
-            error
-        })?;
+        let mut xephyr = spawn_xephyr(&display, geometry, &parent_display).await?;
+        wait_for_display(&display, &mut xephyr)
+            .await
+            .map_err(|error| {
+                let _ = xephyr.start_kill();
+                error
+            })?;
 
         let mut window_manager = spawn_window_manager(&display).await.map_err(|error| {
             let _ = xephyr.start_kill();
@@ -322,19 +326,47 @@ impl AppSessionManager {
         Ok(display)
     }
 
-    pub async fn send_click(&self, x: i32, y: i32, button: Button) -> Result<String, McpError> {
+    pub async fn send_click(
+        &self,
+        x: i32,
+        y: i32,
+        button: Button,
+        hold_ms: u64,
+    ) -> Result<String, McpError> {
+        if hold_ms > 5_000 {
+            return Err(invalid_params("hold_ms must be 5000 or less"));
+        }
+
         let display = self.with_session_display().await?;
-        let output = command_with_display("xdotool", &display)
+        let move_output = command_with_display("xdotool", &display)
             .arg("mousemove")
             .arg(x.to_string())
             .arg(y.to_string())
-            .arg("click")
+            .output()
+            .await
+            .map_err(|error| internal_error(format!("failed to run xdotool mousemove: {error}")))?;
+        ensure_success(move_output, "xdotool mousemove")?;
+
+        let down_output = command_with_display("xdotool", &display)
+            .arg("mousedown")
             .arg(button.0.to_string())
             .output()
             .await
-            .map_err(|error| internal_error(format!("failed to run xdotool click: {error}")))?;
+            .map_err(|error| internal_error(format!("failed to run xdotool mousedown: {error}")))?;
+        ensure_success(down_output, "xdotool mousedown")?;
 
-        ensure_success(output, "xdotool click")?;
+        if hold_ms > 0 {
+            sleep(Duration::from_millis(hold_ms)).await;
+        }
+
+        let up_output = command_with_display("xdotool", &display)
+            .arg("mouseup")
+            .arg(button.0.to_string())
+            .output()
+            .await
+            .map_err(|error| internal_error(format!("failed to run xdotool mouseup: {error}")))?;
+        ensure_success(up_output, "xdotool mouseup")?;
+
         Ok(display)
     }
 
@@ -503,12 +535,18 @@ async fn stop_child(child: &mut Child) {
     let _ = child.wait().await;
 }
 
-async fn spawn_xephyr(display: &str, geometry: Geometry) -> Result<Child, McpError> {
+async fn spawn_xephyr(
+    display: &str,
+    geometry: Geometry,
+    parent_display: &str,
+) -> Result<Child, McpError> {
     Command::new("Xephyr")
         .arg(display)
         .arg("-screen")
         .arg(geometry.screen_arg())
         .arg("-resizeable")
+        .arg("-no-host-grab")
+        .env("DISPLAY", parent_display)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -518,7 +556,9 @@ async fn spawn_xephyr(display: &str, geometry: Geometry) -> Result<Child, McpErr
             std::io::ErrorKind::NotFound => {
                 internal_error("Xephyr is not installed or not on PATH")
             }
-            _ => internal_error(format!("failed to start Xephyr: {error}")),
+            _ => internal_error(format!(
+                "failed to start Xephyr on parent display {parent_display}: {error}"
+            )),
         })
 }
 
@@ -544,8 +584,14 @@ fn background_command_with_display(program: impl AsRef<OsStr>, display: &str) ->
     command
 }
 
-async fn wait_for_display(display: &str) -> Result<(), McpError> {
+async fn wait_for_display(display: &str, xephyr: &mut Child) -> Result<(), McpError> {
     for _ in 0..50 {
+        if let Ok(Some(status)) = xephyr.try_wait() {
+            return Err(internal_error(format!(
+                "Xephyr exited during startup with status {status}"
+            )));
+        }
+
         match command_with_display("xdotool", display)
             .arg("getdisplaygeometry")
             .output()
@@ -563,6 +609,59 @@ async fn wait_for_display(display: &str) -> Result<(), McpError> {
     Err(internal_error(format!(
         "Xephyr display {display} did not become ready"
     )))
+}
+
+async fn detect_parent_display(target_display: &str) -> Result<String, McpError> {
+    let mut candidates = Vec::new();
+
+    if let Ok(display) = std::env::var(PARENT_DISPLAY_ENV) {
+        push_display_candidate(&mut candidates, display);
+    }
+
+    if let Ok(display) = std::env::var("DISPLAY") {
+        push_display_candidate(&mut candidates, display);
+    }
+
+    push_display_candidate(&mut candidates, ":0".to_string());
+    push_display_candidate(&mut candidates, ":1".to_string());
+
+    for candidate in candidates {
+        if candidate == target_display {
+            continue;
+        }
+
+        if display_is_usable(&candidate).await? {
+            return Ok(candidate);
+        }
+    }
+
+    Err(internal_error(format!(
+        "no usable parent X display found; set {PARENT_DISPLAY_ENV} to the display Xephyr should open on"
+    )))
+}
+
+fn push_display_candidate(candidates: &mut Vec<String>, display: String) {
+    let display = display.trim();
+    if display.is_empty() || candidates.iter().any(|candidate| candidate == display) {
+        return;
+    }
+
+    candidates.push(display.to_string());
+}
+
+async fn display_is_usable(display: &str) -> Result<bool, McpError> {
+    let output = command_with_display("xdotool", display)
+        .arg("getdisplaygeometry")
+        .output()
+        .await
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => {
+                internal_error("xdotool is not installed or not on PATH")
+            }
+            _ => internal_error(format!("failed to probe parent display {display}: {error}")),
+        })?;
+
+    Ok(output.status.success())
 }
 
 async fn list_windows_for_display(display: &str) -> Result<Vec<Window>, McpError> {

@@ -98,6 +98,10 @@ struct ClickRequest {
     y: i32,
     #[schemars(description = "Mouse button number: 1 left, 2 middle, 3 right. Defaults to 1.")]
     button: Option<u8>,
+    #[schemars(
+        description = "Milliseconds to hold the button down before release. Defaults to 50."
+    )]
+    hold_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -239,6 +243,7 @@ impl AppMakerServer {
                 request.x,
                 request.y,
                 Button::try_from(request.button.unwrap_or(1))?,
+                request.hold_ms.unwrap_or(50),
             )
             .await?;
 
