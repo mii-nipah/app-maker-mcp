@@ -6,7 +6,10 @@ authors = ["nipah~✰! <mii_nipah@pm.me>"]
 description = "MCP server that lets agents see and control native (X11) applications inside an isolated Xephyr display."
 license = "BSD-3-Clause"
 repository = "https://github.com/mii-nipah/app-maker-mcp"
+documentation = "https://github.com/mii-nipah/app-maker-mcp#readme"
 readme = "README.md"
+keywords = ["llm", "agents", "mcp", "x11", "automation"]
+categories = ["development-tools", "command-line-utilities", "os::linux-apis", "gui", "accessibility"]
 
 [dependencies]
 anyhow = "1.0.102"
