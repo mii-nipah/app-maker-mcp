@@ -1,0 +1,731 @@
+use std::{
+    collections::BTreeMap,
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+
+use rmcp::ErrorData as McpError;
+use rmcp::schemars;
+use serde::Serialize;
+use tokio::{process::Child, process::Command, sync::Mutex, time::sleep};
+
+const DEFAULT_WIDTH: u32 = 1280;
+const DEFAULT_HEIGHT: u32 = 720;
+const DEFAULT_DEPTH: u8 = 24;
+const DEFAULT_DISPLAY_START: u16 = 99;
+const DISPLAY_SEARCH_LIMIT: u16 = 199;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub struct Geometry {
+    pub width: u32,
+    pub height: u32,
+    pub depth: u8,
+}
+
+impl Geometry {
+    pub fn from_request(
+        width: Option<u32>,
+        height: Option<u32>,
+        depth: Option<u8>,
+    ) -> Result<Self, McpError> {
+        let geometry = Self {
+            width: width.unwrap_or(DEFAULT_WIDTH),
+            height: height.unwrap_or(DEFAULT_HEIGHT),
+            depth: depth.unwrap_or(DEFAULT_DEPTH),
+        };
+
+        if geometry.width == 0 || geometry.height == 0 {
+            return Err(invalid_params("width and height must be greater than zero"));
+        }
+
+        if geometry.depth == 0 {
+            return Err(invalid_params("depth must be greater than zero"));
+        }
+
+        Ok(geometry)
+    }
+
+    fn screen_arg(self) -> String {
+        format!("{}x{}x{}", self.width, self.height, self.depth)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Button(u8);
+
+impl TryFrom<u8> for Button {
+    type Error = McpError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1..=5 => Ok(Self(value)),
+            _ => Err(invalid_params("button must be between 1 and 5")),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionInfo {
+    pub status: String,
+    pub display: String,
+    pub display_number: u16,
+    pub geometry: Geometry,
+}
+
+#[derive(Debug, Clone)]
+pub struct StopResult {
+    pub stopped: bool,
+    pub killed_app_processes: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScreenshotResult {
+    pub display: String,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct WindowListResult {
+    pub display: String,
+    pub windows: Vec<Window>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Window {
+    pub id: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct WindowActionResult {
+    pub display: String,
+    pub window_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunResult {
+    pub display: String,
+    pub pid: Option<u32>,
+    pub command: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AppSessionManager {
+    session: std::sync::Arc<Mutex<Option<AppSession>>>,
+}
+
+#[derive(Debug)]
+struct AppSession {
+    display: String,
+    display_number: u16,
+    geometry: Geometry,
+    xephyr: Child,
+    window_manager: Child,
+    apps: Vec<Child>,
+}
+
+impl AppSessionManager {
+    pub async fn start(
+        &self,
+        requested_display: Option<u16>,
+        geometry: Geometry,
+    ) -> Result<SessionInfo, McpError> {
+        let mut session = self.session.lock().await;
+
+        if let Some(existing) = session.as_mut() {
+            if existing.is_alive() {
+                if requested_display.is_some_and(|number| number != existing.display_number) {
+                    return Err(invalid_params(format!(
+                        "session is already running on {}; stop it before starting another display",
+                        existing.display
+                    )));
+                }
+
+                if existing.geometry != geometry {
+                    return Err(invalid_params(
+                        "session is already running with a different geometry; stop it before changing size or depth",
+                    ));
+                }
+
+                return Ok(existing.info("already-running"));
+            }
+
+            existing.stop().await;
+            *session = None;
+        }
+
+        let display_number = match requested_display {
+            Some(number) => {
+                ensure_display_number_available(number)?;
+                number
+            }
+            None => find_free_display_number()?,
+        };
+        let display = format!(":{display_number}");
+
+        let mut xephyr = spawn_xephyr(&display, geometry).await?;
+        wait_for_display(&display).await.map_err(|error| {
+            let _ = xephyr.start_kill();
+            error
+        })?;
+
+        let mut window_manager = spawn_window_manager(&display).await.map_err(|error| {
+            let _ = xephyr.start_kill();
+            error
+        })?;
+        sleep(Duration::from_millis(250)).await;
+        if let Ok(Some(status)) = window_manager.try_wait() {
+            let _ = xephyr.start_kill();
+            return Err(internal_error(format!(
+                "fluxbox exited during startup with status {status}"
+            )));
+        }
+
+        let new_session = AppSession {
+            display,
+            display_number,
+            geometry,
+            xephyr,
+            window_manager,
+            apps: Vec::new(),
+        };
+        let info = new_session.info("started");
+        *session = Some(new_session);
+
+        Ok(info)
+    }
+
+    pub async fn stop(&self) -> StopResult {
+        let mut session = self.session.lock().await;
+        let Some(mut active_session) = session.take() else {
+            return StopResult {
+                stopped: false,
+                killed_app_processes: 0,
+            };
+        };
+
+        let killed_app_processes = active_session.apps.len();
+        active_session.stop().await;
+
+        StopResult {
+            stopped: true,
+            killed_app_processes,
+        }
+    }
+
+    pub async fn screenshot(
+        &self,
+        path: PathBuf,
+        overwrite: bool,
+    ) -> Result<ScreenshotResult, McpError> {
+        let display = self.with_session_display().await?;
+        let path = absolutize(path)?;
+
+        if path.exists() && !overwrite {
+            return Err(invalid_params(format!(
+                "{} already exists; pass overwrite=true to replace it",
+                path.display()
+            )));
+        }
+
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                internal_error(format!("failed to create {}: {error}", parent.display()))
+            })?;
+        }
+
+        let scrot_result = command_with_display("scrot", &display)
+            .arg(&path)
+            .output()
+            .await;
+
+        match scrot_result {
+            Ok(output) if output.status.success() => Ok(ScreenshotResult { display, path }),
+            Ok(_) => {
+                let import_output = command_with_display("import", &display)
+                    .arg("-window")
+                    .arg("root")
+                    .arg(&path)
+                    .output()
+                    .await
+                    .map_err(|error| {
+                        internal_error(format!(
+                            "scrot failed and ImageMagick import could not start: {error}"
+                        ))
+                    })?;
+
+                ensure_success(import_output, "ImageMagick import")?;
+                Ok(ScreenshotResult { display, path })
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let output = command_with_display("import", &display)
+                    .arg("-window")
+                    .arg("root")
+                    .arg(&path)
+                    .output()
+                    .await
+                    .map_err(|error| {
+                        internal_error(format!(
+                            "neither scrot nor ImageMagick import could start: {error}"
+                        ))
+                    })?;
+
+                ensure_success(output, "ImageMagick import")?;
+                Ok(ScreenshotResult { display, path })
+            }
+            Err(error) => Err(internal_error(format!("failed to run scrot: {error}"))),
+        }
+    }
+
+    pub async fn send_keyboard(
+        &self,
+        text: Option<String>,
+        key: Option<String>,
+        delay_ms: u64,
+        clear_modifiers: bool,
+    ) -> Result<String, McpError> {
+        let display = self.with_session_display().await?;
+
+        match (text, key) {
+            (Some(text), None) => {
+                let output = command_with_display("xdotool", &display)
+                    .arg("type")
+                    .arg("--delay")
+                    .arg(delay_ms.to_string())
+                    .arg(text)
+                    .output()
+                    .await
+                    .map_err(|error| {
+                        internal_error(format!("failed to run xdotool type: {error}"))
+                    })?;
+                ensure_success(output, "xdotool type")?;
+            }
+            (None, Some(key)) => {
+                let mut command = command_with_display("xdotool", &display);
+                command.arg("key");
+                if clear_modifiers {
+                    command.arg("--clearmodifiers");
+                }
+                let output = command.arg(key).output().await.map_err(|error| {
+                    internal_error(format!("failed to run xdotool key: {error}"))
+                })?;
+                ensure_success(output, "xdotool key")?;
+            }
+            (Some(_), Some(_)) => {
+                return Err(invalid_params("provide either text or key, not both"));
+            }
+            (None, None) => return Err(invalid_params("provide text or key")),
+        }
+
+        Ok(display)
+    }
+
+    pub async fn send_click(&self, x: i32, y: i32, button: Button) -> Result<String, McpError> {
+        let display = self.with_session_display().await?;
+        let output = command_with_display("xdotool", &display)
+            .arg("mousemove")
+            .arg(x.to_string())
+            .arg(y.to_string())
+            .arg("click")
+            .arg(button.0.to_string())
+            .output()
+            .await
+            .map_err(|error| internal_error(format!("failed to run xdotool click: {error}")))?;
+
+        ensure_success(output, "xdotool click")?;
+        Ok(display)
+    }
+
+    pub async fn send_move(&self, x: i32, y: i32) -> Result<String, McpError> {
+        let display = self.with_session_display().await?;
+        let output = command_with_display("xdotool", &display)
+            .arg("mousemove")
+            .arg(x.to_string())
+            .arg(y.to_string())
+            .output()
+            .await
+            .map_err(|error| internal_error(format!("failed to run xdotool mousemove: {error}")))?;
+
+        ensure_success(output, "xdotool mousemove")?;
+        Ok(display)
+    }
+
+    pub async fn list_windows(&self) -> Result<WindowListResult, McpError> {
+        let display = self.with_session_display().await?;
+        let windows = list_windows_for_display(&display).await?;
+        Ok(WindowListResult { display, windows })
+    }
+
+    pub async fn focus_window(
+        &self,
+        window_id: Option<String>,
+        title: Option<String>,
+    ) -> Result<WindowActionResult, McpError> {
+        let display = self.with_session_display().await?;
+        let window_id = resolve_window(&display, window_id, title).await?;
+        let output = command_with_display("xdotool", &display)
+            .arg("windowactivate")
+            .arg("--sync")
+            .arg(&window_id)
+            .output()
+            .await
+            .map_err(|error| {
+                internal_error(format!("failed to run xdotool windowactivate: {error}"))
+            })?;
+
+        ensure_success(output, "xdotool windowactivate")?;
+
+        Ok(WindowActionResult { display, window_id })
+    }
+
+    pub async fn kill_window(
+        &self,
+        window_id: Option<String>,
+        title: Option<String>,
+    ) -> Result<WindowActionResult, McpError> {
+        let display = self.with_session_display().await?;
+        let window_id = resolve_window(&display, window_id, title).await?;
+        let output = command_with_display("xdotool", &display)
+            .arg("windowkill")
+            .arg(&window_id)
+            .output()
+            .await
+            .map_err(|error| {
+                internal_error(format!("failed to run xdotool windowkill: {error}"))
+            })?;
+
+        ensure_success(output, "xdotool windowkill")?;
+
+        Ok(WindowActionResult { display, window_id })
+    }
+
+    pub async fn run_app(
+        &self,
+        command: String,
+        args: Vec<String>,
+        working_directory: Option<PathBuf>,
+        env: BTreeMap<String, String>,
+    ) -> Result<RunResult, McpError> {
+        if command.trim().is_empty() {
+            return Err(invalid_params("command cannot be empty"));
+        }
+
+        let mut session = self.session.lock().await;
+        let active_session = session.as_mut().ok_or_else(session_not_started)?;
+        active_session.reap_finished_apps();
+
+        let mut process = Command::new(&command);
+        process
+            .args(args)
+            .env("DISPLAY", &active_session.display)
+            .env("QT_QPA_PLATFORM", "xcb")
+            .env("GDK_BACKEND", "x11")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+
+        for (key, value) in env {
+            process.env(key, value);
+        }
+
+        if let Some(working_directory) = working_directory {
+            process.current_dir(working_directory);
+        }
+
+        let child = process
+            .spawn()
+            .map_err(|error| internal_error(format!("failed to launch {command}: {error}")))?;
+        let pid = child.id();
+        let display = active_session.display.clone();
+        active_session.apps.push(child);
+
+        Ok(RunResult {
+            display,
+            pid,
+            command,
+        })
+    }
+
+    async fn with_session_display(&self) -> Result<String, McpError> {
+        let mut session = self.session.lock().await;
+        let active_session = session.as_mut().ok_or_else(session_not_started)?;
+        if !active_session.is_alive() {
+            active_session.stop().await;
+            *session = None;
+            return Err(internal_error(
+                "the appmaker display stopped unexpectedly; start it again",
+            ));
+        }
+        active_session.reap_finished_apps();
+        Ok(active_session.display.clone())
+    }
+}
+
+impl AppSession {
+    fn info(&self, status: impl Into<String>) -> SessionInfo {
+        SessionInfo {
+            status: status.into(),
+            display: self.display.clone(),
+            display_number: self.display_number,
+            geometry: self.geometry,
+        }
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.xephyr.try_wait(), Ok(None))
+    }
+
+    fn reap_finished_apps(&mut self) {
+        self.apps
+            .retain_mut(|child| matches!(child.try_wait(), Ok(None) | Err(_)));
+    }
+
+    async fn stop(&mut self) {
+        for app in &mut self.apps {
+            stop_child(app).await;
+        }
+        self.apps.clear();
+
+        stop_child(&mut self.window_manager).await;
+        stop_child(&mut self.xephyr).await;
+    }
+}
+
+async fn stop_child(child: &mut Child) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+}
+
+async fn spawn_xephyr(display: &str, geometry: Geometry) -> Result<Child, McpError> {
+    Command::new("Xephyr")
+        .arg(display)
+        .arg("-screen")
+        .arg(geometry.screen_arg())
+        .arg("-resizeable")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => {
+                internal_error("Xephyr is not installed or not on PATH")
+            }
+            _ => internal_error(format!("failed to start Xephyr: {error}")),
+        })
+}
+
+async fn spawn_window_manager(display: &str) -> Result<Child, McpError> {
+    background_command_with_display("fluxbox", display)
+        .spawn()
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => {
+                internal_error("fluxbox is not installed or not on PATH")
+            }
+            _ => internal_error(format!("failed to start fluxbox: {error}")),
+        })
+}
+
+fn background_command_with_display(program: impl AsRef<OsStr>, display: &str) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env("DISPLAY", display)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    command
+}
+
+async fn wait_for_display(display: &str) -> Result<(), McpError> {
+    for _ in 0..50 {
+        match command_with_display("xdotool", display)
+            .arg("getdisplaygeometry")
+            .output()
+            .await
+        {
+            Ok(output) if output.status.success() => return Ok(()),
+            Ok(_) => sleep(Duration::from_millis(100)).await,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(internal_error("xdotool is not installed or not on PATH"));
+            }
+            Err(_) => sleep(Duration::from_millis(100)).await,
+        }
+    }
+
+    Err(internal_error(format!(
+        "Xephyr display {display} did not become ready"
+    )))
+}
+
+async fn list_windows_for_display(display: &str) -> Result<Vec<Window>, McpError> {
+    let output = command_with_display("xdotool", display)
+        .arg("search")
+        .arg("--onlyvisible")
+        .arg("--name")
+        .arg(".*")
+        .output()
+        .await
+        .map_err(|error| internal_error(format!("failed to run xdotool search: {error}")))?;
+
+    if !output.status.success() {
+        return Ok(Vec::new());
+    }
+
+    let ids = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect::<Vec<_>>();
+
+    let mut windows = Vec::with_capacity(ids.len());
+    for id in ids {
+        let title_output = command_with_display("xdotool", display)
+            .arg("getwindowname")
+            .arg(&id)
+            .output()
+            .await
+            .map_err(|error| {
+                internal_error(format!("failed to read window title for {id}: {error}"))
+            })?;
+
+        let title = if title_output.status.success() {
+            String::from_utf8_lossy(&title_output.stdout)
+                .trim()
+                .to_string()
+        } else {
+            String::new()
+        };
+
+        windows.push(Window { id, title });
+    }
+
+    Ok(windows)
+}
+
+async fn resolve_window(
+    display: &str,
+    window_id: Option<String>,
+    title: Option<String>,
+) -> Result<String, McpError> {
+    match (window_id, title) {
+        (Some(window_id), None) if !window_id.trim().is_empty() => Ok(window_id),
+        (None, Some(title)) if !title.trim().is_empty() => {
+            let output = command_with_display("xdotool", display)
+                .arg("search")
+                .arg("--onlyvisible")
+                .arg("--name")
+                .arg(&title)
+                .output()
+                .await
+                .map_err(|error| {
+                    internal_error(format!("failed to run xdotool search: {error}"))
+                })?;
+
+            if !output.status.success() {
+                return Err(invalid_params(format!(
+                    "no visible window matched title {title:?}"
+                )));
+            }
+
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| invalid_params(format!("no visible window matched title {title:?}")))
+        }
+        (Some(_), Some(_)) => Err(invalid_params(
+            "provide either window_id or title, not both",
+        )),
+        _ => Err(invalid_params("provide window_id or title")),
+    }
+}
+
+fn command_with_display(program: impl AsRef<OsStr>, display: &str) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env("DISPLAY", display)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    command
+}
+
+fn ensure_success(output: std::process::Output, program: &str) -> Result<(), McpError> {
+    if output.status.success() {
+        return Ok(());
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let details = if stderr.is_empty() { stdout } else { stderr };
+
+    Err(internal_error(format!(
+        "{program} failed with status {}{}",
+        output.status,
+        if details.is_empty() {
+            String::new()
+        } else {
+            format!(": {details}")
+        }
+    )))
+}
+
+fn find_free_display_number() -> Result<u16, McpError> {
+    (DEFAULT_DISPLAY_START..=DISPLAY_SEARCH_LIMIT)
+        .find(|number| !display_number_has_files(*number))
+        .ok_or_else(|| internal_error("no free display number found between 99 and 199"))
+}
+
+fn ensure_display_number_available(display_number: u16) -> Result<(), McpError> {
+    if display_number_has_files(display_number) {
+        return Err(invalid_params(format!(
+            "display :{display_number} appears to be in use"
+        )));
+    }
+
+    Ok(())
+}
+
+fn display_number_has_files(display_number: u16) -> bool {
+    Path::new(&format!("/tmp/.X11-unix/X{display_number}")).exists()
+        || Path::new(&format!("/tmp/.X{display_number}-lock")).exists()
+}
+
+fn absolutize(path: PathBuf) -> Result<PathBuf, McpError> {
+    if path.as_os_str().is_empty() {
+        return Err(invalid_params("path cannot be empty"));
+    }
+
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        std::env::current_dir()
+            .map(|current_dir| current_dir.join(path))
+            .map_err(|error| {
+                internal_error(format!("failed to resolve current directory: {error}"))
+            })
+    }
+}
+
+fn session_not_started() -> McpError {
+    invalid_params("appmaker-start must be called before this tool")
+}
+
+fn invalid_params(message: impl Into<String>) -> McpError {
+    McpError::invalid_params(message.into(), None)
+}
+
+fn internal_error(message: impl Into<String>) -> McpError {
+    McpError::internal_error(message.into(), None)
+}
