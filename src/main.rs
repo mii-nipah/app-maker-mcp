@@ -1,18 +1,20 @@
 mod session;
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, fs, path::PathBuf};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use rmcp::{
     ErrorData as McpError, ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Json, wrapper::Parameters},
-    model::{ServerCapabilities, ServerInfo},
+    model::{CallToolResult, Content, ServerCapabilities, ServerInfo},
     schemars, tool, tool_handler, tool_router,
     transport::stdio,
 };
 use serde::{Deserialize, Serialize};
 use session::{
-    AppSessionManager, Button, DEFAULT_CLICK_HOLD_MS, DEFAULT_KEY_DELAY_MS,
-    DEFAULT_MOUSE_MOVE_DURATION_MS, DEFAULT_PRE_CLICK_DELAY_MS, Geometry,
+    AppSessionManager, Button, DEFAULT_CLICK_HOLD_MS, DEFAULT_DOUBLE_CLICK_INTERVAL_MS,
+    DEFAULT_DRAG_RELEASE_DELAY_MS, DEFAULT_KEY_DELAY_MS, DEFAULT_MOUSE_MOVE_DURATION_MS,
+    DEFAULT_PRE_CLICK_DELAY_MS, DEFAULT_SCROLL_INTERVAL_MS, Geometry, ScrollDirection,
 };
 
 #[derive(Debug, Clone)]
@@ -72,6 +74,7 @@ struct ScreenshotRequest {
 struct ScreenshotOutput {
     path: PathBuf,
     display: String,
+    mime_type: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -123,6 +126,92 @@ struct MoveRequest {
     y: i32,
     #[schemars(description = "Milliseconds used for gradual pointer movement. Defaults to 120.")]
     duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DoubleClickRequest {
+    x: i32,
+    y: i32,
+    #[schemars(description = "Mouse button number: 1 left, 2 middle, 3 right. Defaults to 1.")]
+    button: Option<u8>,
+    #[schemars(
+        description = "Milliseconds to hold each click down before release. Defaults to 50."
+    )]
+    hold_ms: Option<u64>,
+    #[schemars(description = "Milliseconds between the two clicks. Defaults to 120.")]
+    interval_ms: Option<u64>,
+    #[schemars(
+        description = "Milliseconds used for gradual pointer movement before the double-click. Defaults to 120."
+    )]
+    move_duration_ms: Option<u64>,
+    #[schemars(
+        description = "Milliseconds to wait after pointer movement before pressing. Defaults to 50."
+    )]
+    pre_click_delay_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct MouseDownRequest {
+    x: i32,
+    y: i32,
+    #[schemars(description = "Mouse button number: 1 left, 2 middle, 3 right. Defaults to 1.")]
+    button: Option<u8>,
+    #[schemars(
+        description = "Milliseconds used for gradual pointer movement before pressing. Defaults to 120."
+    )]
+    move_duration_ms: Option<u64>,
+    #[schemars(
+        description = "Milliseconds to wait after pointer movement before pressing. Defaults to 50."
+    )]
+    pre_press_delay_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct MouseUpRequest {
+    #[schemars(description = "Mouse button number: 1 left, 2 middle, 3 right. Defaults to 1.")]
+    button: Option<u8>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DragRequest {
+    from_x: i32,
+    from_y: i32,
+    to_x: i32,
+    to_y: i32,
+    #[schemars(description = "Mouse button number to hold while dragging. Defaults to 1.")]
+    button: Option<u8>,
+    #[schemars(
+        description = "Milliseconds used for gradual pointer movement before pressing. Defaults to 120."
+    )]
+    start_move_duration_ms: Option<u64>,
+    #[schemars(
+        description = "Milliseconds used for gradual movement from start to end. Defaults to 120."
+    )]
+    drag_duration_ms: Option<u64>,
+    #[schemars(description = "Milliseconds to wait after pressing before moving. Defaults to 50.")]
+    hold_ms: Option<u64>,
+    #[schemars(description = "Milliseconds to wait at the end before release. Defaults to 50.")]
+    release_delay_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ScrollRequest {
+    x: i32,
+    y: i32,
+    #[schemars(description = "Scroll direction: up, down, left, or right.")]
+    direction: ScrollDirection,
+    #[schemars(description = "Number of wheel clicks to send. Defaults to 1.")]
+    clicks: Option<u8>,
+    #[schemars(description = "Milliseconds between wheel clicks. Defaults to 40.")]
+    interval_ms: Option<u64>,
+    #[schemars(
+        description = "Milliseconds used for gradual pointer movement before scrolling. Defaults to 120."
+    )]
+    move_duration_ms: Option<u64>,
+    #[schemars(
+        description = "Milliseconds to wait after pointer movement before scrolling. Defaults to 50."
+    )]
+    pre_scroll_delay_ms: Option<u64>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -211,16 +300,13 @@ impl AppMakerServer {
     async fn screenshot(
         &self,
         Parameters(request): Parameters<ScreenshotRequest>,
-    ) -> Result<Json<ScreenshotOutput>, McpError> {
+    ) -> Result<CallToolResult, McpError> {
         let result = self
             .manager
             .screenshot(request.path, request.overwrite.unwrap_or(false))
             .await?;
 
-        Ok(Json(ScreenshotOutput {
-            path: result.path,
-            display: result.display,
-        }))
+        screenshot_result(result)
     }
 
     #[tool(
@@ -287,6 +373,133 @@ impl AppMakerServer {
                 request
                     .duration_ms
                     .unwrap_or(DEFAULT_MOUSE_MOVE_DURATION_MS),
+            )
+            .await?;
+        Ok(Json(InputOutput { display }))
+    }
+
+    #[tool(
+        name = "appmaker-send-double-click",
+        description = "Move the pointer and perform a paced double-click inside the isolated display."
+    )]
+    async fn send_double_click(
+        &self,
+        Parameters(request): Parameters<DoubleClickRequest>,
+    ) -> Result<Json<InputOutput>, McpError> {
+        let display = self
+            .manager
+            .send_double_click(
+                request.x,
+                request.y,
+                Button::try_from(request.button.unwrap_or(1))?,
+                request.hold_ms.unwrap_or(DEFAULT_CLICK_HOLD_MS),
+                request
+                    .interval_ms
+                    .unwrap_or(DEFAULT_DOUBLE_CLICK_INTERVAL_MS),
+                request
+                    .move_duration_ms
+                    .unwrap_or(DEFAULT_MOUSE_MOVE_DURATION_MS),
+                request
+                    .pre_click_delay_ms
+                    .unwrap_or(DEFAULT_PRE_CLICK_DELAY_MS),
+            )
+            .await?;
+        Ok(Json(InputOutput { display }))
+    }
+
+    #[tool(
+        name = "appmaker-send-mouse-down",
+        description = "Move the pointer and press a mouse button without releasing it."
+    )]
+    async fn send_mouse_down(
+        &self,
+        Parameters(request): Parameters<MouseDownRequest>,
+    ) -> Result<Json<InputOutput>, McpError> {
+        let display = self
+            .manager
+            .send_mouse_down(
+                request.x,
+                request.y,
+                Button::try_from(request.button.unwrap_or(1))?,
+                request
+                    .move_duration_ms
+                    .unwrap_or(DEFAULT_MOUSE_MOVE_DURATION_MS),
+                request
+                    .pre_press_delay_ms
+                    .unwrap_or(DEFAULT_PRE_CLICK_DELAY_MS),
+            )
+            .await?;
+        Ok(Json(InputOutput { display }))
+    }
+
+    #[tool(
+        name = "appmaker-send-mouse-up",
+        description = "Release a mouse button at the current pointer position."
+    )]
+    async fn send_mouse_up(
+        &self,
+        Parameters(request): Parameters<MouseUpRequest>,
+    ) -> Result<Json<InputOutput>, McpError> {
+        let display = self
+            .manager
+            .send_mouse_up(Button::try_from(request.button.unwrap_or(1))?)
+            .await?;
+        Ok(Json(InputOutput { display }))
+    }
+
+    #[tool(
+        name = "appmaker-send-drag",
+        description = "Drag from one position to another with gradual movement and a held mouse button."
+    )]
+    async fn send_drag(
+        &self,
+        Parameters(request): Parameters<DragRequest>,
+    ) -> Result<Json<InputOutput>, McpError> {
+        let display = self
+            .manager
+            .send_drag(
+                request.from_x,
+                request.from_y,
+                request.to_x,
+                request.to_y,
+                Button::try_from(request.button.unwrap_or(1))?,
+                request
+                    .start_move_duration_ms
+                    .unwrap_or(DEFAULT_MOUSE_MOVE_DURATION_MS),
+                request
+                    .drag_duration_ms
+                    .unwrap_or(DEFAULT_MOUSE_MOVE_DURATION_MS),
+                request.hold_ms.unwrap_or(DEFAULT_CLICK_HOLD_MS),
+                request
+                    .release_delay_ms
+                    .unwrap_or(DEFAULT_DRAG_RELEASE_DELAY_MS),
+            )
+            .await?;
+        Ok(Json(InputOutput { display }))
+    }
+
+    #[tool(
+        name = "appmaker-send-scroll",
+        description = "Move the pointer and send mouse wheel scroll events inside the isolated display."
+    )]
+    async fn send_scroll(
+        &self,
+        Parameters(request): Parameters<ScrollRequest>,
+    ) -> Result<Json<InputOutput>, McpError> {
+        let display = self
+            .manager
+            .send_scroll(
+                request.x,
+                request.y,
+                request.direction,
+                request.clicks.unwrap_or(1),
+                request.interval_ms.unwrap_or(DEFAULT_SCROLL_INTERVAL_MS),
+                request
+                    .move_duration_ms
+                    .unwrap_or(DEFAULT_MOUSE_MOVE_DURATION_MS),
+                request
+                    .pre_scroll_delay_ms
+                    .unwrap_or(DEFAULT_PRE_CLICK_DELAY_MS),
             )
             .await?;
         Ok(Json(InputOutput { display }))
@@ -370,6 +583,58 @@ impl AppMakerServer {
             pid: result.pid,
             command: result.command,
         }))
+    }
+}
+
+fn screenshot_result(result: session::ScreenshotResult) -> Result<CallToolResult, McpError> {
+    let mime_type = mime_type_for_path(&result.path).to_string();
+    let image = fs::read(&result.path).map_err(|error| {
+        McpError::internal_error(
+            format!(
+                "failed to read screenshot {}: {error}",
+                result.path.display()
+            ),
+            None,
+        )
+    })?;
+    let encoded = BASE64_STANDARD.encode(image);
+    let metadata = ScreenshotOutput {
+        path: result.path,
+        display: result.display,
+        mime_type: mime_type.clone(),
+    };
+    let structured = serde_json::to_value(&metadata).map_err(|error| {
+        McpError::internal_error(
+            format!("failed to serialize screenshot metadata: {error}"),
+            None,
+        )
+    })?;
+
+    let mut tool_result = CallToolResult::success(vec![
+        Content::text(format!(
+            "Screenshot saved to {} on display {}.",
+            metadata.path.display(),
+            metadata.display
+        )),
+        Content::image(encoded, mime_type),
+    ]);
+    tool_result.structured_content = Some(structured);
+
+    Ok(tool_result)
+}
+
+fn mime_type_for_path(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("bmp") => "image/bmp",
+        _ => "image/png",
     }
 }
 

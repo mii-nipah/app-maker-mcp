@@ -8,7 +8,7 @@ use std::{
 
 use rmcp::ErrorData as McpError;
 use rmcp::schemars;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::{process::Child, process::Command, sync::Mutex, time::sleep};
 
 const DEFAULT_WIDTH: u32 = 1280;
@@ -21,8 +21,12 @@ pub const DEFAULT_KEY_DELAY_MS: u64 = 40;
 pub const DEFAULT_MOUSE_MOVE_DURATION_MS: u64 = 120;
 pub const DEFAULT_PRE_CLICK_DELAY_MS: u64 = 50;
 pub const DEFAULT_CLICK_HOLD_MS: u64 = 50;
+pub const DEFAULT_DOUBLE_CLICK_INTERVAL_MS: u64 = 120;
+pub const DEFAULT_DRAG_RELEASE_DELAY_MS: u64 = 50;
+pub const DEFAULT_SCROLL_INTERVAL_MS: u64 = 40;
 const MAX_INPUT_DELAY_MS: u64 = 5_000;
 const MOUSE_STEP_INTERVAL_MS: u64 = 16;
+const MAX_SCROLL_CLICKS: u8 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Geometry {
@@ -69,6 +73,26 @@ impl TryFrom<u8> for Button {
         match value {
             1..=5 => Ok(Self(value)),
             _ => Err(invalid_params("button must be between 1 and 5")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ScrollDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl ScrollDirection {
+    fn button_number(self) -> u8 {
+        match self {
+            Self::Up => 4,
+            Self::Down => 5,
+            Self::Left => 6,
+            Self::Right => 7,
         }
     }
 }
@@ -368,25 +392,141 @@ impl AppSessionManager {
             sleep(Duration::from_millis(pre_click_delay_ms)).await;
         }
 
-        let down_output = command_with_display("xdotool", &display)
-            .arg("mousedown")
-            .arg(button.0.to_string())
-            .output()
-            .await
-            .map_err(|error| internal_error(format!("failed to run xdotool mousedown: {error}")))?;
-        ensure_success(down_output, "xdotool mousedown")?;
+        click_current_position(&display, button, hold_ms).await?;
+
+        Ok(display)
+    }
+
+    pub async fn send_double_click(
+        &self,
+        x: i32,
+        y: i32,
+        button: Button,
+        hold_ms: u64,
+        interval_ms: u64,
+        move_duration_ms: u64,
+        pre_click_delay_ms: u64,
+    ) -> Result<String, McpError> {
+        validate_delay("hold_ms", hold_ms)?;
+        validate_delay("interval_ms", interval_ms)?;
+        validate_delay("move_duration_ms", move_duration_ms)?;
+        validate_delay("pre_click_delay_ms", pre_click_delay_ms)?;
+
+        let display = self.with_session_display().await?;
+        move_mouse(&display, x, y, move_duration_ms).await?;
+
+        if pre_click_delay_ms > 0 {
+            sleep(Duration::from_millis(pre_click_delay_ms)).await;
+        }
+
+        click_current_position(&display, button, hold_ms).await?;
+
+        if interval_ms > 0 {
+            sleep(Duration::from_millis(interval_ms)).await;
+        }
+
+        click_current_position(&display, button, hold_ms).await?;
+
+        Ok(display)
+    }
+
+    pub async fn send_mouse_down(
+        &self,
+        x: i32,
+        y: i32,
+        button: Button,
+        move_duration_ms: u64,
+        pre_press_delay_ms: u64,
+    ) -> Result<String, McpError> {
+        validate_delay("move_duration_ms", move_duration_ms)?;
+        validate_delay("pre_press_delay_ms", pre_press_delay_ms)?;
+
+        let display = self.with_session_display().await?;
+        move_mouse(&display, x, y, move_duration_ms).await?;
+
+        if pre_press_delay_ms > 0 {
+            sleep(Duration::from_millis(pre_press_delay_ms)).await;
+        }
+
+        mouse_down(&display, button).await?;
+        Ok(display)
+    }
+
+    pub async fn send_mouse_up(&self, button: Button) -> Result<String, McpError> {
+        let display = self.with_session_display().await?;
+        mouse_up(&display, button).await?;
+        Ok(display)
+    }
+
+    pub async fn send_drag(
+        &self,
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        button: Button,
+        start_move_duration_ms: u64,
+        drag_duration_ms: u64,
+        hold_ms: u64,
+        release_delay_ms: u64,
+    ) -> Result<String, McpError> {
+        validate_delay("start_move_duration_ms", start_move_duration_ms)?;
+        validate_delay("drag_duration_ms", drag_duration_ms)?;
+        validate_delay("hold_ms", hold_ms)?;
+        validate_delay("release_delay_ms", release_delay_ms)?;
+
+        let display = self.with_session_display().await?;
+        move_mouse(&display, from_x, from_y, start_move_duration_ms).await?;
+        mouse_down(&display, button).await?;
 
         if hold_ms > 0 {
             sleep(Duration::from_millis(hold_ms)).await;
         }
 
-        let up_output = command_with_display("xdotool", &display)
-            .arg("mouseup")
-            .arg(button.0.to_string())
-            .output()
-            .await
-            .map_err(|error| internal_error(format!("failed to run xdotool mouseup: {error}")))?;
-        ensure_success(up_output, "xdotool mouseup")?;
+        move_mouse(&display, to_x, to_y, drag_duration_ms).await?;
+
+        if release_delay_ms > 0 {
+            sleep(Duration::from_millis(release_delay_ms)).await;
+        }
+
+        mouse_up(&display, button).await?;
+
+        Ok(display)
+    }
+
+    pub async fn send_scroll(
+        &self,
+        x: i32,
+        y: i32,
+        direction: ScrollDirection,
+        clicks: u8,
+        interval_ms: u64,
+        move_duration_ms: u64,
+        pre_scroll_delay_ms: u64,
+    ) -> Result<String, McpError> {
+        if clicks == 0 || clicks > MAX_SCROLL_CLICKS {
+            return Err(invalid_params(format!(
+                "clicks must be between 1 and {MAX_SCROLL_CLICKS}"
+            )));
+        }
+        validate_delay("interval_ms", interval_ms)?;
+        validate_delay("move_duration_ms", move_duration_ms)?;
+        validate_delay("pre_scroll_delay_ms", pre_scroll_delay_ms)?;
+
+        let display = self.with_session_display().await?;
+        move_mouse(&display, x, y, move_duration_ms).await?;
+
+        if pre_scroll_delay_ms > 0 {
+            sleep(Duration::from_millis(pre_scroll_delay_ms)).await;
+        }
+
+        for click_index in 0..clicks {
+            scroll_once(&display, direction).await?;
+
+            if click_index + 1 < clicks && interval_ms > 0 {
+                sleep(Duration::from_millis(interval_ms)).await;
+            }
+        }
 
         Ok(display)
     }
@@ -559,6 +699,7 @@ async fn spawn_xephyr(
         .arg("-screen")
         .arg(geometry.screen_arg())
         .arg("-resizeable")
+        .arg("-sw-cursor")
         .arg("-no-host-grab")
         .env("DISPLAY", parent_display)
         .stdin(Stdio::null())
@@ -717,6 +858,53 @@ async fn move_mouse_once(display: &str, x: i32, y: i32) -> Result<(), McpError> 
     ensure_success(output, "xdotool mousemove")
 }
 
+async fn click_current_position(
+    display: &str,
+    button: Button,
+    hold_ms: u64,
+) -> Result<(), McpError> {
+    mouse_down(display, button).await?;
+
+    if hold_ms > 0 {
+        sleep(Duration::from_millis(hold_ms)).await;
+    }
+
+    mouse_up(display, button).await
+}
+
+async fn mouse_down(display: &str, button: Button) -> Result<(), McpError> {
+    let output = command_with_display("xdotool", display)
+        .arg("mousedown")
+        .arg(button.0.to_string())
+        .output()
+        .await
+        .map_err(|error| internal_error(format!("failed to run xdotool mousedown: {error}")))?;
+
+    ensure_success(output, "xdotool mousedown")
+}
+
+async fn mouse_up(display: &str, button: Button) -> Result<(), McpError> {
+    let output = command_with_display("xdotool", display)
+        .arg("mouseup")
+        .arg(button.0.to_string())
+        .output()
+        .await
+        .map_err(|error| internal_error(format!("failed to run xdotool mouseup: {error}")))?;
+
+    ensure_success(output, "xdotool mouseup")
+}
+
+async fn scroll_once(display: &str, direction: ScrollDirection) -> Result<(), McpError> {
+    let output = command_with_display("xdotool", display)
+        .arg("click")
+        .arg(direction.button_number().to_string())
+        .output()
+        .await
+        .map_err(|error| internal_error(format!("failed to run xdotool scroll click: {error}")))?;
+
+    ensure_success(output, "xdotool scroll click")
+}
+
 async fn current_mouse_position(display: &str) -> Result<(i32, i32), McpError> {
     let output = command_with_display("xdotool", display)
         .arg("getmouselocation")
@@ -774,7 +962,7 @@ async fn list_windows_for_display(display: &str) -> Result<Vec<Window>, McpError
         .arg("search")
         .arg("--onlyvisible")
         .arg("--name")
-        .arg(".*")
+        .arg(".")
         .output()
         .await
         .map_err(|error| internal_error(format!("failed to run xdotool search: {error}")))?;
@@ -809,7 +997,9 @@ async fn list_windows_for_display(display: &str) -> Result<Vec<Window>, McpError
             String::new()
         };
 
-        windows.push(Window { id, title });
+        if !title.is_empty() {
+            windows.push(Window { id, title });
+        }
     }
 
     Ok(windows)

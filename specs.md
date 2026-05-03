@@ -8,6 +8,7 @@ Currently it's only for linux and works only in non-wayland native apps, but oth
 ## Plan
 Use an isolated fake X11 display.
 - Xephyr: visible nested X11 display for live debugging.
+  - Uses a software cursor so humans can watch the agent's pointer movement inside the nested display.
 - fluxbox: tiny window manager inside the fake display.
 - xdotool: mouse/keyboard/window control.
 - scrot or ImageMagick import: screenshots.
@@ -33,11 +34,16 @@ The mcp tool should be well encapsulated and easy to use, the agent should not h
 ### Tools
 - `appmaker-start`: starts the fake display and window manager, returns the DISPLAY value to use for apps.
 - `appmaker-stop`: stops the fake display and all its apps.
-- `appmaker-screenshot`: takes a screenshot of the fake display and saves it to a file.
+- `appmaker-screenshot`: takes a screenshot of the fake display, saves it to a file, and returns image content directly to the MCP client.
 - `appmaker-send-keyboard`: sends keyboard input to the fake display.
-- `appmaker-send-click`: sends mouse click input to the fake display (requires position and mouse button).
-- `appmaker-send-move`: sends mouse move input to the fake display (requires position).
-- `appmaker-list-windows`: lists the windows currently open in the fake display (for debugging).
+- `appmaker-send-click`: gradually moves the pointer and sends paced mouse click input to the fake display (requires position and mouse button).
+- `appmaker-send-double-click`: gradually moves the pointer and sends a paced double-click.
+- `appmaker-send-mouse-down`: gradually moves the pointer and presses a mouse button without releasing it.
+- `appmaker-send-mouse-up`: releases a mouse button at the current pointer position.
+- `appmaker-send-drag`: drags from one position to another with a held mouse button.
+- `appmaker-send-scroll`: moves the pointer and sends mouse wheel scroll events.
+- `appmaker-send-move`: gradually sends mouse move input to the fake display (requires position).
+- `appmaker-list-windows`: lists visible top-level application windows in the fake display.
 - `appmaker-focus-window`: focuses a specific window in the fake display (requires window ID or title).
 - `appmaker-kill-window`: kills a specific window in the fake display (requires window ID or title).
 - `appmaker-run`: runs a command inside the fake display (sets DISPLAY and runs the command).
