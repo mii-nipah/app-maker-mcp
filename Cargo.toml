@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.102"
 base64 = "0.22.1"
+image = { version = "0.25.8", default-features = false, features = ["png"] }
 reqwest = "0.13.3"
 rmcp = { version = "1.6.0", features = ["transport-io"] }
 serde = { version = "1.0.228", features = ["derive"] }

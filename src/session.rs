@@ -1,11 +1,12 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
 
+use image::{Rgba, RgbaImage};
 use rmcp::ErrorData as McpError;
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,8 @@ pub const DEFAULT_SCROLL_INTERVAL_MS: u64 = 40;
 const MAX_INPUT_DELAY_MS: u64 = 5_000;
 const MOUSE_STEP_INTERVAL_MS: u64 = 16;
 const MAX_SCROLL_CLICKS: u8 = 100;
+const IDLE_CURSOR_RADIUS: i32 = 10;
+const PRESSED_CURSOR_RADIUS: i32 = 14;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Geometry {
@@ -115,6 +118,14 @@ pub struct StopResult {
 pub struct ScreenshotResult {
     pub display: String,
     pub path: PathBuf,
+    pub cursor: Option<CursorSnapshot>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CursorSnapshot {
+    pub x: i32,
+    pub y: i32,
+    pub pressed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -155,6 +166,7 @@ struct AppSession {
     xephyr: Child,
     window_manager: Child,
     apps: Vec<Child>,
+    pressed_buttons: BTreeSet<u8>,
 }
 
 impl AppSessionManager {
@@ -224,6 +236,7 @@ impl AppSessionManager {
             xephyr,
             window_manager,
             apps: Vec::new(),
+            pressed_buttons: BTreeSet::new(),
         };
         let info = new_session.info("started");
         *session = Some(new_session);
@@ -253,9 +266,16 @@ impl AppSessionManager {
         &self,
         path: PathBuf,
         overwrite: bool,
+        show_cursor: bool,
     ) -> Result<ScreenshotResult, McpError> {
-        let display = self.with_session_display().await?;
+        let (display, pointer_pressed) = self.with_session_pointer_state().await?;
         let path = absolutize(path)?;
+
+        if show_cursor && !is_png_path(&path) {
+            return Err(invalid_params(
+                "show_cursor currently requires a .png screenshot path",
+            ));
+        }
 
         if path.exists() && !overwrite {
             return Err(invalid_params(format!(
@@ -270,13 +290,28 @@ impl AppSessionManager {
             })?;
         }
 
+        let cursor = if show_cursor {
+            let (pointer_x, pointer_y) = current_mouse_position(&display).await?;
+            Some(CursorSnapshot {
+                x: pointer_x,
+                y: pointer_y,
+                pressed: pointer_pressed,
+            })
+        } else {
+            None
+        };
+
         let scrot_result = command_with_display("scrot", &display)
             .arg(&path)
             .output()
             .await;
 
-        match scrot_result {
-            Ok(output) if output.status.success() => Ok(ScreenshotResult { display, path }),
+        let result = match scrot_result {
+            Ok(output) if output.status.success() => Ok(ScreenshotResult {
+                display,
+                path,
+                cursor,
+            }),
             Ok(_) => {
                 let import_output = command_with_display("import", &display)
                     .arg("-window")
@@ -291,7 +326,11 @@ impl AppSessionManager {
                     })?;
 
                 ensure_success(import_output, "ImageMagick import")?;
-                Ok(ScreenshotResult { display, path })
+                Ok(ScreenshotResult {
+                    display,
+                    path,
+                    cursor,
+                })
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let output = command_with_display("import", &display)
@@ -307,10 +346,20 @@ impl AppSessionManager {
                     })?;
 
                 ensure_success(output, "ImageMagick import")?;
-                Ok(ScreenshotResult { display, path })
+                Ok(ScreenshotResult {
+                    display,
+                    path,
+                    cursor,
+                })
             }
             Err(error) => Err(internal_error(format!("failed to run scrot: {error}"))),
+        }?;
+
+        if let Some(cursor) = result.cursor {
+            paint_cursor_overlay(&result.path, cursor)?;
         }
+
+        Ok(result)
     }
 
     pub async fn send_keyboard(
@@ -392,7 +441,8 @@ impl AppSessionManager {
             sleep(Duration::from_millis(pre_click_delay_ms)).await;
         }
 
-        click_current_position(&display, button, hold_ms).await?;
+        self.click_current_position(&display, button, hold_ms)
+            .await?;
 
         Ok(display)
     }
@@ -419,13 +469,15 @@ impl AppSessionManager {
             sleep(Duration::from_millis(pre_click_delay_ms)).await;
         }
 
-        click_current_position(&display, button, hold_ms).await?;
+        self.click_current_position(&display, button, hold_ms)
+            .await?;
 
         if interval_ms > 0 {
             sleep(Duration::from_millis(interval_ms)).await;
         }
 
-        click_current_position(&display, button, hold_ms).await?;
+        self.click_current_position(&display, button, hold_ms)
+            .await?;
 
         Ok(display)
     }
@@ -448,13 +500,13 @@ impl AppSessionManager {
             sleep(Duration::from_millis(pre_press_delay_ms)).await;
         }
 
-        mouse_down(&display, button).await?;
+        self.press_button(&display, button).await?;
         Ok(display)
     }
 
     pub async fn send_mouse_up(&self, button: Button) -> Result<String, McpError> {
         let display = self.with_session_display().await?;
-        mouse_up(&display, button).await?;
+        self.release_button(&display, button).await?;
         Ok(display)
     }
 
@@ -477,7 +529,7 @@ impl AppSessionManager {
 
         let display = self.with_session_display().await?;
         move_mouse(&display, from_x, from_y, start_move_duration_ms).await?;
-        mouse_down(&display, button).await?;
+        self.press_button(&display, button).await?;
 
         if hold_ms > 0 {
             sleep(Duration::from_millis(hold_ms)).await;
@@ -489,7 +541,7 @@ impl AppSessionManager {
             sleep(Duration::from_millis(release_delay_ms)).await;
         }
 
-        mouse_up(&display, button).await?;
+        self.release_button(&display, button).await?;
 
         Ok(display)
     }
@@ -647,6 +699,61 @@ impl AppSessionManager {
         }
         active_session.reap_finished_apps();
         Ok(active_session.display.clone())
+    }
+
+    async fn with_session_pointer_state(&self) -> Result<(String, bool), McpError> {
+        let mut session = self.session.lock().await;
+        let active_session = session.as_mut().ok_or_else(session_not_started)?;
+        if !active_session.is_alive() {
+            active_session.stop().await;
+            *session = None;
+            return Err(internal_error(
+                "the appmaker display stopped unexpectedly; start it again",
+            ));
+        }
+        active_session.reap_finished_apps();
+        Ok((
+            active_session.display.clone(),
+            !active_session.pressed_buttons.is_empty(),
+        ))
+    }
+
+    async fn click_current_position(
+        &self,
+        display: &str,
+        button: Button,
+        hold_ms: u64,
+    ) -> Result<(), McpError> {
+        self.press_button(display, button).await?;
+
+        if hold_ms > 0 {
+            sleep(Duration::from_millis(hold_ms)).await;
+        }
+
+        self.release_button(display, button).await
+    }
+
+    async fn press_button(&self, display: &str, button: Button) -> Result<(), McpError> {
+        mouse_down(display, button).await?;
+        self.set_button_pressed(button, true).await;
+        Ok(())
+    }
+
+    async fn release_button(&self, display: &str, button: Button) -> Result<(), McpError> {
+        mouse_up(display, button).await?;
+        self.set_button_pressed(button, false).await;
+        Ok(())
+    }
+
+    async fn set_button_pressed(&self, button: Button, pressed: bool) {
+        let mut session = self.session.lock().await;
+        if let Some(active_session) = session.as_mut() {
+            if pressed {
+                active_session.pressed_buttons.insert(button.0);
+            } else {
+                active_session.pressed_buttons.remove(&button.0);
+            }
+        }
     }
 }
 
@@ -858,20 +965,6 @@ async fn move_mouse_once(display: &str, x: i32, y: i32) -> Result<(), McpError> 
     ensure_success(output, "xdotool mousemove")
 }
 
-async fn click_current_position(
-    display: &str,
-    button: Button,
-    hold_ms: u64,
-) -> Result<(), McpError> {
-    mouse_down(display, button).await?;
-
-    if hold_ms > 0 {
-        sleep(Duration::from_millis(hold_ms)).await;
-    }
-
-    mouse_up(display, button).await
-}
-
 async fn mouse_down(display: &str, button: Button) -> Result<(), McpError> {
     let output = command_with_display("xdotool", display)
         .arg("mousedown")
@@ -955,6 +1048,149 @@ fn validate_delay(name: &str, delay_ms: u64) -> Result<(), McpError> {
     }
 
     Ok(())
+}
+
+fn is_png_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
+}
+
+fn paint_cursor_overlay(path: &Path, cursor: CursorSnapshot) -> Result<(), McpError> {
+    let mut image = image::open(path)
+        .map_err(|error| {
+            internal_error(format!(
+                "failed to decode screenshot {} for cursor overlay: {error}",
+                path.display()
+            ))
+        })?
+        .to_rgba8();
+
+    draw_cursor_marker(&mut image, cursor);
+    image.save(path).map_err(|error| {
+        internal_error(format!(
+            "failed to write screenshot {} with cursor overlay: {error}",
+            path.display()
+        ))
+    })
+}
+
+fn draw_cursor_marker(image: &mut RgbaImage, cursor: CursorSnapshot) {
+    if cursor.pressed {
+        draw_disc(
+            image,
+            cursor.x,
+            cursor.y,
+            PRESSED_CURSOR_RADIUS + 3,
+            rgba(0, 0, 0, 85),
+        );
+        draw_disc(
+            image,
+            cursor.x,
+            cursor.y,
+            PRESSED_CURSOR_RADIUS,
+            rgba(255, 122, 87, 145),
+        );
+        draw_ring(
+            image,
+            cursor.x,
+            cursor.y,
+            PRESSED_CURSOR_RADIUS,
+            PRESSED_CURSOR_RADIUS - 2,
+            rgba(255, 255, 255, 240),
+        );
+        draw_disc(image, cursor.x, cursor.y, 5, rgba(255, 66, 56, 245));
+    } else {
+        draw_disc(
+            image,
+            cursor.x,
+            cursor.y,
+            IDLE_CURSOR_RADIUS + 3,
+            rgba(0, 0, 0, 85),
+        );
+        draw_disc(
+            image,
+            cursor.x,
+            cursor.y,
+            IDLE_CURSOR_RADIUS,
+            rgba(255, 255, 255, 225),
+        );
+        draw_ring(
+            image,
+            cursor.x,
+            cursor.y,
+            IDLE_CURSOR_RADIUS,
+            IDLE_CURSOR_RADIUS - 2,
+            rgba(28, 185, 165, 245),
+        );
+        draw_disc(image, cursor.x, cursor.y, 3, rgba(24, 24, 27, 235));
+    }
+}
+
+fn draw_disc(image: &mut RgbaImage, center_x: i32, center_y: i32, radius: i32, color: Rgba<u8>) {
+    draw_circle_region(image, center_x, center_y, radius, 0, color);
+}
+
+fn draw_ring(
+    image: &mut RgbaImage,
+    center_x: i32,
+    center_y: i32,
+    outer_radius: i32,
+    inner_radius: i32,
+    color: Rgba<u8>,
+) {
+    draw_circle_region(image, center_x, center_y, outer_radius, inner_radius, color);
+}
+
+fn draw_circle_region(
+    image: &mut RgbaImage,
+    center_x: i32,
+    center_y: i32,
+    outer_radius: i32,
+    inner_radius: i32,
+    color: Rgba<u8>,
+) {
+    let outer_squared = outer_radius * outer_radius;
+    let inner_squared = inner_radius * inner_radius;
+
+    for pixel_y in (center_y - outer_radius)..=(center_y + outer_radius) {
+        for pixel_x in (center_x - outer_radius)..=(center_x + outer_radius) {
+            let dx = pixel_x - center_x;
+            let dy = pixel_y - center_y;
+            let distance_squared = dx * dx + dy * dy;
+            if distance_squared <= outer_squared && distance_squared >= inner_squared {
+                blend_pixel(image, pixel_x, pixel_y, color);
+            }
+        }
+    }
+}
+
+fn blend_pixel(image: &mut RgbaImage, pixel_x: i32, pixel_y: i32, color: Rgba<u8>) {
+    if pixel_x < 0 || pixel_y < 0 {
+        return;
+    }
+
+    let (width, height) = image.dimensions();
+    let pixel_x = pixel_x as u32;
+    let pixel_y = pixel_y as u32;
+    if pixel_x >= width || pixel_y >= height {
+        return;
+    }
+
+    let destination = image.get_pixel_mut(pixel_x, pixel_y);
+    let alpha = u16::from(color[3]);
+    let inverse_alpha = 255 - alpha;
+
+    for channel in 0..3 {
+        destination[channel] = ((u16::from(color[channel]) * alpha
+            + u16::from(destination[channel]) * inverse_alpha)
+            / 255) as u8;
+    }
+    destination[3] = destination[3].max(color[3]);
+}
+
+fn rgba(red: u8, green: u8, blue: u8, alpha: u8) -> Rgba<u8> {
+    Rgba([red, green, blue, alpha])
 }
 
 async fn list_windows_for_display(display: &str) -> Result<Vec<Window>, McpError> {
@@ -1122,4 +1358,58 @@ fn invalid_params(message: impl Into<String>) -> McpError {
 
 fn internal_error(message: impl Into<String>) -> McpError {
     McpError::internal_error(message.into(), None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn cursor_overlay_marks_idle_and_pressed_states_differently() {
+        let idle_path = unique_temp_png("idle");
+        let pressed_path = unique_temp_png("pressed");
+        let blank = RgbaImage::from_pixel(48, 48, rgba(255, 255, 255, 255));
+        blank.save(&idle_path).unwrap();
+        blank.save(&pressed_path).unwrap();
+
+        paint_cursor_overlay(
+            &idle_path,
+            CursorSnapshot {
+                x: 24,
+                y: 24,
+                pressed: false,
+            },
+        )
+        .unwrap();
+        paint_cursor_overlay(
+            &pressed_path,
+            CursorSnapshot {
+                x: 24,
+                y: 24,
+                pressed: true,
+            },
+        )
+        .unwrap();
+
+        let idle = image::open(&idle_path).unwrap().to_rgba8();
+        let pressed = image::open(&pressed_path).unwrap().to_rgba8();
+        let blank_pixel = rgba(255, 255, 255, 255);
+
+        assert_ne!(*idle.get_pixel(24, 24), blank_pixel);
+        assert_ne!(*pressed.get_pixel(24, 24), blank_pixel);
+        assert_ne!(*idle.get_pixel(24, 24), *pressed.get_pixel(24, 24));
+
+        fs::remove_file(idle_path).unwrap();
+        fs::remove_file(pressed_path).unwrap();
+    }
+
+    fn unique_temp_png(label: &str) -> PathBuf {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("appmaker-cursor-overlay-{label}-{timestamp}.png"))
+    }
 }

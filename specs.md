@@ -34,7 +34,7 @@ The mcp tool should be well encapsulated and easy to use, the agent should not h
 ### Tools
 - `appmaker-start`: starts the fake display and window manager, returns the DISPLAY value to use for apps.
 - `appmaker-stop`: stops the fake display and all its apps.
-- `appmaker-screenshot`: takes a screenshot of the fake display, saves it to a file, and returns image content directly to the MCP client.
+- `appmaker-screenshot`: takes a screenshot of the fake display, saves it to a file, and returns image content directly to the MCP client. Optionally paints a synthetic cursor marker into PNG screenshots with `show_cursor=true`; the marker changes style when a mouse button is currently held through AppMaker tools.
 - `appmaker-send-keyboard`: sends keyboard input to the fake display.
 - `appmaker-send-click`: gradually moves the pointer and sends paced mouse click input to the fake display (requires position and mouse button).
 - `appmaker-send-double-click`: gradually moves the pointer and sends a paced double-click.

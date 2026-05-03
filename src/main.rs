@@ -68,6 +68,10 @@ struct ScreenshotRequest {
     path: PathBuf,
     #[schemars(description = "Allow replacing an existing screenshot file. Defaults to false.")]
     overwrite: Option<bool>,
+    #[schemars(
+        description = "Paint a synthetic cursor marker at the current pointer position in a PNG screenshot. Uses a distinct pressed style when a mouse button is currently held. Defaults to false."
+    )]
+    show_cursor: Option<bool>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -75,6 +79,14 @@ struct ScreenshotOutput {
     path: PathBuf,
     display: String,
     mime_type: String,
+    cursor: Option<ScreenshotCursorOutput>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+struct ScreenshotCursorOutput {
+    x: i32,
+    y: i32,
+    pressed: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -303,7 +315,11 @@ impl AppMakerServer {
     ) -> Result<CallToolResult, McpError> {
         let result = self
             .manager
-            .screenshot(request.path, request.overwrite.unwrap_or(false))
+            .screenshot(
+                request.path,
+                request.overwrite.unwrap_or(false),
+                request.show_cursor.unwrap_or(false),
+            )
             .await?;
 
         screenshot_result(result)
@@ -598,10 +614,16 @@ fn screenshot_result(result: session::ScreenshotResult) -> Result<CallToolResult
         )
     })?;
     let encoded = BASE64_STANDARD.encode(image);
+    let cursor = result.cursor.map(|cursor| ScreenshotCursorOutput {
+        x: cursor.x,
+        y: cursor.y,
+        pressed: cursor.pressed,
+    });
     let metadata = ScreenshotOutput {
         path: result.path,
         display: result.display,
         mime_type: mime_type.clone(),
+        cursor,
     };
     let structured = serde_json::to_value(&metadata).map_err(|error| {
         McpError::internal_error(
