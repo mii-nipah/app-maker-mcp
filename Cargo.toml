@@ -2,6 +2,10 @@
 name = "app-maker-mcp"
 version = "0.1.0"
 edition = "2024"
+authors = ["nipah~✰! <mii_nipah@pm.me>"]
+description = "MCP server that lets agents see and control native (X11) applications inside an isolated Xephyr display."
+license = "BSD-3-Clause"
+repository = "https://github.com/mii-nipah/app-maker-mcp"
 
 [dependencies]
 anyhow = "1.0.102"
