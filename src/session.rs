@@ -17,6 +17,12 @@ const DEFAULT_DEPTH: u8 = 24;
 const DEFAULT_DISPLAY_START: u16 = 99;
 const DISPLAY_SEARCH_LIMIT: u16 = 199;
 const PARENT_DISPLAY_ENV: &str = "APPMAKER_PARENT_DISPLAY";
+pub const DEFAULT_KEY_DELAY_MS: u64 = 40;
+pub const DEFAULT_MOUSE_MOVE_DURATION_MS: u64 = 120;
+pub const DEFAULT_PRE_CLICK_DELAY_MS: u64 = 50;
+pub const DEFAULT_CLICK_HOLD_MS: u64 = 50;
+const MAX_INPUT_DELAY_MS: u64 = 5_000;
+const MOUSE_STEP_INTERVAL_MS: u64 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Geometry {
@@ -290,6 +296,7 @@ impl AppSessionManager {
         delay_ms: u64,
         clear_modifiers: bool,
     ) -> Result<String, McpError> {
+        validate_delay("delay_ms", delay_ms)?;
         let display = self.with_session_display().await?;
 
         match (text, key) {
@@ -307,15 +314,30 @@ impl AppSessionManager {
                 ensure_success(output, "xdotool type")?;
             }
             (None, Some(key)) => {
-                let mut command = command_with_display("xdotool", &display);
-                command.arg("key");
-                if clear_modifiers {
-                    command.arg("--clearmodifiers");
+                let keys = key
+                    .split_whitespace()
+                    .filter(|key| !key.is_empty())
+                    .collect::<Vec<_>>();
+
+                if keys.is_empty() {
+                    return Err(invalid_params("key cannot be empty"));
                 }
-                let output = command.arg(key).output().await.map_err(|error| {
-                    internal_error(format!("failed to run xdotool key: {error}"))
-                })?;
-                ensure_success(output, "xdotool key")?;
+
+                for (index, key) in keys.iter().enumerate() {
+                    let mut command = command_with_display("xdotool", &display);
+                    command.arg("key");
+                    if clear_modifiers {
+                        command.arg("--clearmodifiers");
+                    }
+                    let output = command.arg(key).output().await.map_err(|error| {
+                        internal_error(format!("failed to run xdotool key: {error}"))
+                    })?;
+                    ensure_success(output, "xdotool key")?;
+
+                    if index + 1 < keys.len() && delay_ms > 0 {
+                        sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                }
             }
             (Some(_), Some(_)) => {
                 return Err(invalid_params("provide either text or key, not both"));
@@ -332,20 +354,19 @@ impl AppSessionManager {
         y: i32,
         button: Button,
         hold_ms: u64,
+        move_duration_ms: u64,
+        pre_click_delay_ms: u64,
     ) -> Result<String, McpError> {
-        if hold_ms > 5_000 {
-            return Err(invalid_params("hold_ms must be 5000 or less"));
-        }
+        validate_delay("hold_ms", hold_ms)?;
+        validate_delay("move_duration_ms", move_duration_ms)?;
+        validate_delay("pre_click_delay_ms", pre_click_delay_ms)?;
 
         let display = self.with_session_display().await?;
-        let move_output = command_with_display("xdotool", &display)
-            .arg("mousemove")
-            .arg(x.to_string())
-            .arg(y.to_string())
-            .output()
-            .await
-            .map_err(|error| internal_error(format!("failed to run xdotool mousemove: {error}")))?;
-        ensure_success(move_output, "xdotool mousemove")?;
+        move_mouse(&display, x, y, move_duration_ms).await?;
+
+        if pre_click_delay_ms > 0 {
+            sleep(Duration::from_millis(pre_click_delay_ms)).await;
+        }
 
         let down_output = command_with_display("xdotool", &display)
             .arg("mousedown")
@@ -370,17 +391,10 @@ impl AppSessionManager {
         Ok(display)
     }
 
-    pub async fn send_move(&self, x: i32, y: i32) -> Result<String, McpError> {
+    pub async fn send_move(&self, x: i32, y: i32, duration_ms: u64) -> Result<String, McpError> {
+        validate_delay("duration_ms", duration_ms)?;
         let display = self.with_session_display().await?;
-        let output = command_with_display("xdotool", &display)
-            .arg("mousemove")
-            .arg(x.to_string())
-            .arg(y.to_string())
-            .output()
-            .await
-            .map_err(|error| internal_error(format!("failed to run xdotool mousemove: {error}")))?;
-
-        ensure_success(output, "xdotool mousemove")?;
+        move_mouse(&display, x, y, duration_ms).await?;
         Ok(display)
     }
 
@@ -662,6 +676,97 @@ async fn display_is_usable(display: &str) -> Result<bool, McpError> {
         })?;
 
     Ok(output.status.success())
+}
+
+async fn move_mouse(
+    display: &str,
+    target_x: i32,
+    target_y: i32,
+    duration_ms: u64,
+) -> Result<(), McpError> {
+    if duration_ms == 0 {
+        return move_mouse_once(display, target_x, target_y).await;
+    }
+
+    let (start_x, start_y) = current_mouse_position(display).await?;
+    let steps = (duration_ms / MOUSE_STEP_INTERVAL_MS).clamp(1, 240);
+    let step_delay_ms = (duration_ms / steps).max(1);
+
+    for step in 1..=steps {
+        let next_x = interpolate(start_x, target_x, step, steps);
+        let next_y = interpolate(start_y, target_y, step, steps);
+        move_mouse_once(display, next_x, next_y).await?;
+
+        if step < steps {
+            sleep(Duration::from_millis(step_delay_ms)).await;
+        }
+    }
+
+    Ok(())
+}
+
+async fn move_mouse_once(display: &str, x: i32, y: i32) -> Result<(), McpError> {
+    let output = command_with_display("xdotool", display)
+        .arg("mousemove")
+        .arg(x.to_string())
+        .arg(y.to_string())
+        .output()
+        .await
+        .map_err(|error| internal_error(format!("failed to run xdotool mousemove: {error}")))?;
+
+    ensure_success(output, "xdotool mousemove")
+}
+
+async fn current_mouse_position(display: &str) -> Result<(i32, i32), McpError> {
+    let output = command_with_display("xdotool", display)
+        .arg("getmouselocation")
+        .arg("--shell")
+        .output()
+        .await
+        .map_err(|error| {
+            internal_error(format!("failed to run xdotool getmouselocation: {error}"))
+        })?;
+
+    if !output.status.success() {
+        ensure_success(output, "xdotool getmouselocation")?;
+        unreachable!("ensure_success returns an error for unsuccessful output");
+    }
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    let x = parse_shell_i32(&text, "X")?;
+    let y = parse_shell_i32(&text, "Y")?;
+
+    Ok((x, y))
+}
+
+fn parse_shell_i32(output: &str, key: &str) -> Result<i32, McpError> {
+    let prefix = format!("{key}=");
+    output
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .ok_or_else(|| internal_error(format!("xdotool getmouselocation did not return {key}")))?
+        .parse::<i32>()
+        .map_err(|error| {
+            internal_error(format!(
+                "failed to parse {key} from xdotool output: {error}"
+            ))
+        })
+}
+
+fn interpolate(start: i32, target: i32, step: u64, steps: u64) -> i32 {
+    let start = i64::from(start);
+    let target = i64::from(target);
+    (start + ((target - start) * step as i64 / steps as i64)) as i32
+}
+
+fn validate_delay(name: &str, delay_ms: u64) -> Result<(), McpError> {
+    if delay_ms > MAX_INPUT_DELAY_MS {
+        return Err(invalid_params(format!(
+            "{name} must be {MAX_INPUT_DELAY_MS} or less"
+        )));
+    }
+
+    Ok(())
 }
 
 async fn list_windows_for_display(display: &str) -> Result<Vec<Window>, McpError> {

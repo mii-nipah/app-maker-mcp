@@ -10,7 +10,10 @@ use rmcp::{
     transport::stdio,
 };
 use serde::{Deserialize, Serialize};
-use session::{AppSessionManager, Button, Geometry};
+use session::{
+    AppSessionManager, Button, DEFAULT_CLICK_HOLD_MS, DEFAULT_KEY_DELAY_MS,
+    DEFAULT_MOUSE_MOVE_DURATION_MS, DEFAULT_PRE_CLICK_DELAY_MS, Geometry,
+};
 
 #[derive(Debug, Clone)]
 struct AppMakerServer {
@@ -75,10 +78,12 @@ struct ScreenshotOutput {
 struct KeyboardRequest {
     #[schemars(description = "Text to type into the focused application.")]
     text: Option<String>,
-    #[schemars(description = "xdotool key expression to send, such as Return, ctrl+s, or Alt+F4.")]
+    #[schemars(
+        description = "xdotool key expression to send, such as Return, Tab, space, ctrl+s, etc."
+    )]
     key: Option<String>,
     #[schemars(
-        description = "Typing delay in milliseconds when text is provided. Defaults to 10."
+        description = "Delay in milliseconds between typed characters or key expressions. Defaults to 40."
     )]
     delay_ms: Option<u64>,
     #[schemars(
@@ -102,12 +107,22 @@ struct ClickRequest {
         description = "Milliseconds to hold the button down before release. Defaults to 50."
     )]
     hold_ms: Option<u64>,
+    #[schemars(
+        description = "Milliseconds used for gradual pointer movement before the click. Defaults to 120."
+    )]
+    move_duration_ms: Option<u64>,
+    #[schemars(
+        description = "Milliseconds to wait after pointer movement before pressing. Defaults to 50."
+    )]
+    pre_click_delay_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct MoveRequest {
     x: i32,
     y: i32,
+    #[schemars(description = "Milliseconds used for gradual pointer movement. Defaults to 120.")]
+    duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -221,7 +236,7 @@ impl AppMakerServer {
             .send_keyboard(
                 request.text,
                 request.key,
-                request.delay_ms.unwrap_or(10),
+                request.delay_ms.unwrap_or(DEFAULT_KEY_DELAY_MS),
                 request.clear_modifiers.unwrap_or(true),
             )
             .await?;
@@ -243,7 +258,13 @@ impl AppMakerServer {
                 request.x,
                 request.y,
                 Button::try_from(request.button.unwrap_or(1))?,
-                request.hold_ms.unwrap_or(50),
+                request.hold_ms.unwrap_or(DEFAULT_CLICK_HOLD_MS),
+                request
+                    .move_duration_ms
+                    .unwrap_or(DEFAULT_MOUSE_MOVE_DURATION_MS),
+                request
+                    .pre_click_delay_ms
+                    .unwrap_or(DEFAULT_PRE_CLICK_DELAY_MS),
             )
             .await?;
 
@@ -258,7 +279,16 @@ impl AppMakerServer {
         &self,
         Parameters(request): Parameters<MoveRequest>,
     ) -> Result<Json<InputOutput>, McpError> {
-        let display = self.manager.send_move(request.x, request.y).await?;
+        let display = self
+            .manager
+            .send_move(
+                request.x,
+                request.y,
+                request
+                    .duration_ms
+                    .unwrap_or(DEFAULT_MOUSE_MOVE_DURATION_MS),
+            )
+            .await?;
         Ok(Json(InputOutput { display }))
     }
 
